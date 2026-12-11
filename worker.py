@@ -172,10 +172,14 @@ def transcribe_whisper(video_path):
     return cues
 
 
-# IP datacenter (GitHub Actions) sering kena "Sign in to confirm you're
-# not a bot" di client web bawaan. Client alternatif ini kerap lolos tanpa
-# cookies; yt-dlp mencoba berurutan sampai ada format yang bisa diunduh.
-YT_EXTRACTOR_ARGS = "youtube:player_client=android_vr,ios,tv,web_safari"
+# IP datacenter (GitHub Actions) kena "Sign in to confirm you're not a
+# bot" walau client diganti (run #2 tetap diblokir). Perbaikan: PO Token
+# dari provider bgutil yang jalan sebagai service container di workflow
+# (127.0.0.1:4416) + plugin bgutil-ytdlp-pot-provider di requirements.
+# Client mweb di depan karena PO token paling efektif di client itu;
+# sisanya fallback. Tanpa cookies.
+YT_EXTRACTOR_ARGS = "youtube:player_client=mweb,web_safari,tv,android_vr"
+POT_EXTRACTOR_ARGS = "youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416"
 
 
 def download(url, work):
@@ -186,6 +190,7 @@ def download(url, work):
     """
     cmd = [sys.executable, "-m", "yt_dlp", "--no-playlist",
            "--extractor-args", YT_EXTRACTOR_ARGS,
+           "--extractor-args", POT_EXTRACTOR_ARGS,
            "-f", "bv*[height<=720]+ba/b[height<=720]/b",
            "--merge-output-format", "mp4",
            "--write-auto-subs", "--write-subs",
@@ -506,7 +511,8 @@ def main():
             "(kondisional status terbaca; failed = retry)")
         log("3. Baca projects.sumber_url + pengaturan clip_count/duration")
         log("4. yt-dlp unduh maks 720p + subtitle otomatis id/en, "
-            f"--extractor-args {YT_EXTRACTOR_ARGS}")
+            f"--extractor-args {YT_EXTRACTOR_ARGS} "
+            f"--extractor-args {POT_EXTRACTOR_ARGS}")
         log(f"5. Tanpa subtitle: faster-whisper '{WHISPER_MODEL}' CPU int8")
         log("6. Analisis momen heuristik (skor viral 40-100 + alasan)")
         log("7. Render 1080x1920 blur bg + hook + caption, audio -14 LUFS")

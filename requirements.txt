@@ -1,6 +1,9 @@
 # CLIPGEN AI worker (GitHub Actions, Python 3.11)
 requests>=2.31,<3
-yt-dlp>=2024.8.6
+# >=2025.05.22 wajib untuk framework PO Token Provider
+yt-dlp>=2025.5.22
+# Plugin PO token; versi HARUS sama dengan image provider di workflow
+bgutil-ytdlp-pot-provider==2.0.2
 faster-whisper>=1.0,<2
 numpy>=1.26,<3
 Pillow>=10.0
