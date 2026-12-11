@@ -19,6 +19,15 @@ jobs:
   process:
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    # Provider PO Token bgutil: server HTTP lokal yang membuat token
+    # untuk yt-dlp agar unduhan dari IP datacenter tidak kena cek bot
+    # YouTube. Versi image HARUS sama dengan plugin di requirements.txt.
+    # Port hanya diteruskan ke loopback runner, tidak terekspos publik.
+    services:
+      bgutil-provider:
+        image: brainicism/bgutil-ytdlp-pot-provider:2.0.2
+        ports:
+          - 127.0.0.1:4416:4416
     steps:
       - uses: actions/checkout@v4
 
@@ -41,6 +50,18 @@ jobs:
 
       - name: Install dependensi Python
         run: pip install -r requirements.txt
+
+      - name: Tunggu provider PO Token siap
+        run: |
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:4416/ping >/dev/null 2>&1; then
+              echo "bgutil provider siap (percobaan $i)"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "bgutil provider tidak merespons di 127.0.0.1:4416" >&2
+          exit 1
 
       - name: Proses satu job antrean
         env:
