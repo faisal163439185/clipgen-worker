@@ -50,10 +50,11 @@ class Supabase:
     def __init__(self):
         import requests
         self.s = requests.Session()
-        self.s.headers.update({
-            "apikey": SERVICE_KEY,
-            "Authorization": f"Bearer {SERVICE_KEY}",
-        })
+        self.s.headers.update({"apikey": SERVICE_KEY})
+        # Kunci sb_secret_* dipakai lewat header apikey saja; Authorization
+        # Bearer hanya untuk JWT service_role lama (eyJ...).
+        if SERVICE_KEY.startswith("eyJ"):
+            self.s.headers["Authorization"] = f"Bearer {SERVICE_KEY}"
 
     def _check(self, r, what):
         if r.status_code >= 400:
@@ -188,10 +189,20 @@ def download(url, work):
     Satu panggilan yt-dlp mengambil video sekaligus subtitle, jadi
     extractor-args anti-bot-block berlaku untuk keduanya.
     """
+    import shlex
     cmd = [sys.executable, "-m", "yt_dlp", "--no-playlist",
-           "--extractor-args", YT_EXTRACTOR_ARGS,
-           "--extractor-args", POT_EXTRACTOR_ARGS,
-           "-f", "bv*[height<=720]+ba/b[height<=720]/b",
+           "--ignore-errors"]  # subtitle 429 tidak boleh membatalkan video
+    if os.environ.get("YTDLP_NO_PLAYER_CLIENT") != "1":
+        cmd += ["--extractor-args", YT_EXTRACTOR_ARGS]
+    # Provider PO token hanya ada di GitHub Actions; run lokal bisa
+    # mematikannya (YTDLP_NO_POT=1) dan menambah argumen (mis.
+    # YTDLP_EXTRA_ARGS=--no-check-certificates).
+    if os.environ.get("YTDLP_NO_POT") != "1":
+        cmd += ["--extractor-args", POT_EXTRACTOR_ARGS]
+    cmd += shlex.split(os.environ.get("YTDLP_EXTRA_ARGS", ""))
+    cmd += [
+           "-f", "bv*[height<=720][vcodec^=avc1]+ba[ext=m4a]/"
+                 "bv*[height<=720]+ba/b[height<=720]/b",
            "--merge-output-format", "mp4",
            "--write-auto-subs", "--write-subs",
            "--sub-langs", "id.*,en.*", "--sub-format", "vtt",
