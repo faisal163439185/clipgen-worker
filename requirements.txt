@@ -1,0 +1,6 @@
+# CLIPGEN AI worker (GitHub Actions, Python 3.11)
+requests>=2.31,<3
+yt-dlp>=2024.8.6
+faster-whisper>=1.0,<2
+numpy>=1.26,<3
+Pillow>=10.0
