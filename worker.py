@@ -2,7 +2,8 @@
 """CLIPGEN AI — worker pemrosesan klip (GitHub Actions, gratis).
 
 Satu run = paling banyak SATU job:
-  ambil job 'queued' tertua dari Supabase → tandai 'processing' →
+  ambil job 'queued'/'failed' tertua dari Supabase (failed = retry) →
+  tandai 'processing' →
   unduh video sumber (yt-dlp) → transkrip (subtitle otomatis bila ada,
   fallback faster-whisper small CPU int8) → analisis momen →
   render klip vertikal 1080x1920 format standar pemilik →
@@ -87,14 +88,23 @@ class Supabase:
 
 
 def claim_next_job(sb):
-    """Ambil job queued tertua dan klaim atomik (status masih queued)."""
-    rows = sb.get("/jobs?status=eq.queued&order=created_at.asc&limit=1"
-                  "&select=id,project_id,user_id,created_at")
+    """Ambil job queued/failed tertua dan klaim atomik.
+
+    Job 'failed' ikut diambil agar kegagalan sementara (mis. blokir bot
+    YouTube) ter-retry otomatis di run berikutnya. Klaim tetap kondisional
+    pada status yang terbaca, jadi dua run bersamaan tidak bisa mengklaim
+    job yang sama.
+    """
+    rows = sb.get("/jobs?status=in.(queued,failed)"
+                  "&order=created_at.asc&limit=1"
+                  "&select=id,project_id,user_id,created_at,status")
     if not rows:
         return None
     job = rows[0]
+    if job["status"] == "failed":
+        log("retry job failed", job["id"])
     claimed = sb.patch(
-        f"/jobs?id=eq.{job['id']}&status=eq.queued",
+        f"/jobs?id=eq.{job['id']}&status=eq.{job['status']}",
         {"status": "processing", "tahap": "menyiapkan sumber video",
          "mulai_pada": now_iso(), "error": None})
     if not claimed:  # sudah diklaim run lain
@@ -162,9 +172,20 @@ def transcribe_whisper(video_path):
     return cues
 
 
+# IP datacenter (GitHub Actions) sering kena "Sign in to confirm you're
+# not a bot" di client web bawaan. Client alternatif ini kerap lolos tanpa
+# cookies; yt-dlp mencoba berurutan sampai ada format yang bisa diunduh.
+YT_EXTRACTOR_ARGS = "youtube:player_client=android_vr,ios,tv,web_safari"
+
+
 def download(url, work):
-    """Unduh maks 720p + subtitle otomatis. Return (video_path, cues|None)."""
+    """Unduh maks 720p + subtitle otomatis. Return (video_path, cues|None).
+
+    Satu panggilan yt-dlp mengambil video sekaligus subtitle, jadi
+    extractor-args anti-bot-block berlaku untuk keduanya.
+    """
     cmd = [sys.executable, "-m", "yt_dlp", "--no-playlist",
+           "--extractor-args", YT_EXTRACTOR_ARGS,
            "-f", "bv*[height<=720]+ba/b[height<=720]/b",
            "--merge-output-format", "mp4",
            "--write-auto-subs", "--write-subs",
@@ -480,17 +501,20 @@ def process(sb, job):
 def main():
     if DRY_RUN:
         log("DRY_RUN: rencana run worker CLIPGEN AI")
-        log("1. GET jobs?status=eq.queued tertua, limit 1 (service key)")
-        log("2. Klaim atomik PATCH status=processing (skip bila bukan queued)")
+        log("1. GET jobs status queued/failed tertua, limit 1 (service key)")
+        log("2. Klaim atomik PATCH status=processing "
+            "(kondisional status terbaca; failed = retry)")
         log("3. Baca projects.sumber_url + pengaturan clip_count/duration")
-        log("4. yt-dlp unduh maks 720p + subtitle otomatis id/en")
+        log("4. yt-dlp unduh maks 720p + subtitle otomatis id/en, "
+            f"--extractor-args {YT_EXTRACTOR_ARGS}")
         log(f"5. Tanpa subtitle: faster-whisper '{WHISPER_MODEL}' CPU int8")
         log("6. Analisis momen heuristik (skor viral 40-100 + alasan)")
         log("7. Render 1080x1920 blur bg + hook + caption, audio -14 LUFS")
         log("8. Upload MP4+SRT ke bucket clips: "
             "<user_id>/<project_id>/NN_HOOK.mp4")
         log("9. Insert clips, projects/jobs -> done; error -> failed+pesan")
-        log("Tanpa job queued: keluar 0. Tanpa jaringan/tulisan di dry-run.")
+        log("Tanpa job queued/failed: keluar 0. "
+            "Tanpa jaringan/tulisan di dry-run.")
         return 0
     if not SUPABASE_URL or not SERVICE_KEY:
         log("ERROR: env SUPABASE_URL dan SUPABASE_SERVICE_KEY wajib diisi "
@@ -499,7 +523,7 @@ def main():
     sb = Supabase()
     job = claim_next_job(sb)
     if not job:
-        log("tidak ada job queued, selesai")
+        log("tidak ada job queued/failed, selesai")
         return 0
     log("memproses job", job["id"], "project", job["project_id"])
     try:
