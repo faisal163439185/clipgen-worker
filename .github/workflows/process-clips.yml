@@ -63,8 +63,31 @@ jobs:
           echo "bgutil provider tidak merespons di 127.0.0.1:4416" >&2
           exit 1
 
+      # Cookies YouTube akun cadangan dari secret YT_COOKIES (isi file
+      # Netscape cookies.txt). Ditulis ke file sementara chmod 600 di
+      # luar workspace, dipakai worker lewat YT_COOKIES_FILE, dan
+      # dihapus di langkah terakhir apa pun hasil run-nya. Secret
+      # belum terpasang = file kosong = worker jalan tanpa cookies.
+      - name: Siapkan cookies YouTube (bila secret ada)
+        env:
+          YT_COOKIES: ${{ secrets.YT_COOKIES }}
+        run: |
+          umask 077
+          printf '%s' "$YT_COOKIES" > "$RUNNER_TEMP/yt-cookies.txt"
+          chmod 600 "$RUNNER_TEMP/yt-cookies.txt"
+          if [ -s "$RUNNER_TEMP/yt-cookies.txt" ]; then
+            echo "cookies YouTube terpasang ($(wc -c < "$RUNNER_TEMP/yt-cookies.txt") byte)"
+          else
+            echo "secret YT_COOKIES kosong/belum ada, jalan tanpa cookies"
+          fi
+
       - name: Proses satu job antrean
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          YT_COOKIES_FILE: ${{ runner.temp }}/yt-cookies.txt
         run: python worker.py
+
+      - name: Hapus file cookies
+        if: always()
+        run: rm -f "$RUNNER_TEMP/yt-cookies.txt"
