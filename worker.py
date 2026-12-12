@@ -878,6 +878,18 @@ def process(sb, job):
         raise RuntimeError("Project tidak punya sumber_url maupun "
                            "storage_path (file upload).")
     count, duration, language = parse_settings(project)
+    cfg = project.get("pengaturan") or {}
+    manual = cfg.get("mode") == "manual"
+    manual_start = manual_end = None
+    if manual:
+        try:
+            manual_start = float(cfg["manual_start"])
+            manual_end = float(cfg["manual_end"])
+        except (KeyError, TypeError, ValueError):
+            raise RuntimeError("Mode manual tanpa manual_start/manual_end valid.")
+        if manual_start < 0 or not manual_end > manual_start \
+                or not 5 <= manual_end - manual_start <= 180:
+            raise RuntimeError("Rentang manual harus 5-180 detik, selesai>mulai.")
     sb.patch(f"/projects?id=eq.{project['id']}", {"status": "processing"})
 
     with tempfile.TemporaryDirectory(prefix="clipgen-") as tmp:
@@ -895,8 +907,8 @@ def process(sb, job):
         if not storage_path:
             set_stage(sb, job, "memeriksa durasi + subtitle sumber")
             src_duration, cues = probe_source(url, work)
-            if src_duration and src_duration > LONG_SOURCE_SECONDS \
-                    and cues:
+            if src_duration and cues and (src_duration > LONG_SOURCE_SECONDS
+                    or (manual and src_duration > 1800)):
                 # Video >2 jam: jangan unduh utuh. Analisis dari VTT,
                 # tiap momen diunduh per potongan di loop render.
                 long_source = True
@@ -907,11 +919,28 @@ def process(sb, job):
                 set_stage(sb, job, "mengunduh video sumber")
                 video, dl_cues = download(url, work)
                 cues = cues or dl_cues
-        if not cues:
+        if manual and long_source and not cues:
+            cues = []
+        if not cues and not long_source:
             set_stage(sb, job, "transkrip Whisper")
             cues = transcribe_whisper(video, language)
-        set_stage(sb, job, "analisis momen")
-        moments = find_moments(cues, duration, count)
+        if manual:
+            set_stage(sb, job, "potong manual")
+            hook = str(cfg.get("manual_hook") or "").strip().upper()[:80] \
+                or (_make_hook(cues, manual_start, manual_end)
+                    if cues else "POTONGAN MANUAL")
+            moments = [{
+                "start": round(manual_start, 2),
+                "end": round(manual_end, 2),
+                "duration": round(manual_end - manual_start, 2),
+                "reasons": ["dipilih manual oleh pengguna"],
+                "hook": hook,
+                "keywords": _keywords(cues, manual_start, manual_end)
+                if cues else [],
+                "viral_score": None, "kategori": "Manual"}]
+        else:
+            set_stage(sb, job, "analisis momen")
+            moments = find_moments(cues, duration, count)
         if not moments:
             raise RuntimeError("Tidak ada momen yang bisa dipotong "
                                "dari transkrip.")
@@ -975,6 +1004,7 @@ def process(sb, job):
                 "selesai_detik": moment["end"],
                 "durasi_detik": moment["duration"],
                 "viral_score": moment["viral_score"],
+                "kategori": moment.get("kategori"),
                 "alasan": "; ".join(moment["reasons"]),
                 "storage_path": mp4_path, "srt_path": srt_path})
             log(f"klip {i} selesai: {mp4_path} "
