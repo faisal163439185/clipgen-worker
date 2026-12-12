@@ -425,11 +425,19 @@ def transcribe_range(video_path, start, end, language=None):
 # bot" walau client diganti (run #2 tetap diblokir). Perbaikan: PO Token
 # dari provider bgutil yang jalan sebagai service container di workflow
 # (127.0.0.1:4416) + plugin bgutil-ytdlp-pot-provider di requirements.
-# Client mweb di depan karena PO token paling efektif di client itu;
-# sisanya fallback. Cookies akun cadangan (secret YT_COOKIES -> file
-# YT_COOKIES_FILE) ditambah bila tersedia: IP datacenter GitHub paling
-# sering kena cek bot, cookies + PO token peluang lolosnya paling besar.
-YT_EXTRACTOR_ARGS = "youtube:player_client=mweb,web_safari,tv,android_vr"
+# Client mweb TIDAK lagi di depan: format mweb sekarang SABR-only
+# (di-skip yt-dlp, "page needs to be reloaded") sehingga run gagal
+# walau PO token ada. Urutan: tv, web_safari, android_vr, ios, lalu
+# mweb terakhir sebagai fallback. Cookies akun cadangan (secret
+# YT_COOKIES -> file YT_COOKIES_FILE) ditambah bila tersedia: IP
+# datacenter GitHub paling sering kena cek bot, cookies + PO token
+# peluang lolosnya paling besar.
+# Tantangan JS YouTube (n-sig/EJS) wajib JS runtime: Deno dipasang
+# workflow (denoland/setup-deno), solver dari paket yt-dlp-ejs
+# (ekstra "default" di requirements) + --remote-components ejs:github
+# sebagai cadangan bila paket belum terpasang.
+YT_EXTRACTOR_ARGS = ("youtube:player_client="
+                     "tv,web_safari,android_vr,ios,mweb")
 POT_EXTRACTOR_ARGS = "youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416"
 YT_FORMAT = ("bv*[height<=720][vcodec^=avc1]+ba[ext=m4a]/"
              "bv*[height<=720]+ba/b[height<=720]/b")
@@ -443,6 +451,14 @@ def ytdlp_cmd():
     import shlex
     cmd = [sys.executable, "-m", "yt_dlp", "--no-playlist",
            "--ignore-errors"]  # subtitle 429 tidak boleh membatalkan video
+    # JS runtime untuk EJS challenge solver: Deno (workflow) utama,
+    # Node cadangan lokal. Tanpa runtime, format SABR/n-sig gagal.
+    import shutil
+    for runtime in ("deno", "node"):
+        if shutil.which(runtime):
+            cmd += ["--js-runtimes", runtime]
+            break
+    cmd += ["--remote-components", "ejs:github"]
     if os.environ.get("YTDLP_NO_PLAYER_CLIENT") != "1":
         cmd += ["--extractor-args", YT_EXTRACTOR_ARGS]
     # Provider PO token hanya ada di GitHub Actions; run lokal bisa
