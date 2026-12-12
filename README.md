@@ -46,6 +46,13 @@ Setiap run (jadwal tiap 10 menit, atau manual lewat tombol
      (Dashboard Supabase → Settings → API Keys). **Jangan** pernah
      menaruh key ini di kode, chat, atau frontend — key ini
      melewati Row Level Security.
+   - `YT_COOKIES` (opsional, dianjurkan) = isi file `cookies.txt`
+     format Netscape dari akun Google **cadangan khusus** (jangan
+     akun utama/channel — berisiko ban). Workflow menulisnya ke
+     file sementara chmod 600, worker memakainya lewat
+     `YT_COOKIES_FILE`, lalu file dihapus setelah run. Tanpa
+     secret ini worker tetap jalan, tapi unduhan YouTube dari IP
+     GitHub sering kena cek bot.
 3. Tab **Actions** → aktifkan workflow bila diminta
    ("I understand my workflows, enable them").
 4. Uji: buat proyek dari dashboard https://clipgen-ai.fun/app.html,

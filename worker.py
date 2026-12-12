@@ -17,6 +17,9 @@ Env wajib (GitHub Secrets, JANGAN hardcode):
 Env opsional:
   DRY_RUN=1             cetak rencana saja, tanpa jaringan/tulisan
   WHISPER_MODEL=small   nama model faster-whisper
+  YT_COOKIES_FILE=path  file cookies YouTube (Netscape format) dari
+                        GitHub Secret YT_COOKIES; dipakai yt-dlp
+                        --cookies bila file ada dan tidak kosong
 
 Logika analisis/render/transkrip diadaptasi dari pipeline backend
 yang sudah terbukti (backend/app/analysis.py, render.py, transcribe.py).
@@ -87,6 +90,18 @@ class Supabase:
         self._check(r, f"upload {bucket}/{path}")
         return path
 
+    def download(self, bucket, path, dest):
+        """Unduh objek Storage privat dengan service key (streaming)."""
+        with self.s.get(
+                f"{SUPABASE_URL}/storage/v1/object/{bucket}/{path}",
+                timeout=600, stream=True) as r:
+            self._check(r, f"download {bucket}/{path}")
+            with open(dest, "wb") as fh:
+                for chunk in r.iter_content(chunk_size=1024 * 256):
+                    if chunk:
+                        fh.write(chunk)
+        return dest
+
 
 def claim_next_job(sb):
     """Ambil job queued/failed tertua dan klaim atomik.
@@ -120,36 +135,187 @@ def set_stage(sb, job, tahap):
 
 
 # ------------------------------------------------------------- transkrip
+_VTT_TIME = r"(?:(\d+):)?(\d+):(\d+)[.,](\d+)"
+
+
+def _vtt_seconds(groups):
+    h, m, s, ms = groups
+    return (int(h or 0) * 3600 + int(m) * 60 + int(s)
+            + int((ms + "000")[:3]) / 1000)
+
+
+def _clean_word(word):
+    return re.sub(r"\[.*?\]", "", word).strip()
+
+
 def parse_vtt(path):
-    """Parse WebVTT subtitle otomatis (rolling caption didedupe)."""
+    """Parse WebVTT menjadi cue PER KATA dengan waktu asli.
+
+    Subtitle otomatis YouTube adalah rolling caption: tiap cue
+    mengulang baris sebelumnya (polos) lalu menambah kata baru yang
+    ditandai tag waktu per kata, mis.
+    ``halo<00:00:01.500><c> dunia</c>``. Parser lama membuang tag itu
+    dan menggabungkan cue jadi teks panjang, lalu phrases() membagi
+    waktunya proporsional — caption jadi delay/meleset dari ucapan.
+
+    Sekarang: kata bertag diambil dengan onset tag-nya (kata pertama
+    sebaris memakai waktu mulai cue), baris polos pengulangan
+    dilewati. Bila file tidak punya tag sama sekali (subtitle manual),
+    rolling didedupe dengan hanya mengambil kata BARU dari tiap cue
+    dan menginterpolasi waktunya di dalam cue itu saja.
+    Return: [[start, end, kata], ...] urut, tidak mundur.
+    """
     raw = Path(path).read_text(encoding="utf-8", errors="ignore")
-    cues = []
-    time_re = re.compile(
-        r"(\d+):(\d+):(\d+)[.,](\d+)\s+-->\s+(\d+):(\d+):(\d+)[.,](\d+)")
+    cue_re = re.compile(_VTT_TIME + r"\s+-->\s+" + _VTT_TIME)
+    tag_re = re.compile(r"<" + _VTT_TIME + r">")
+    blocks = []
     for block in re.split(r"\n\n+", raw):
-        m = time_re.search(block)
+        m = cue_re.search(block)
         if not m:
             continue
-        g = [int(x) for x in m.groups()]
-        start = g[0] * 3600 + g[1] * 60 + g[2] + g[3] / 1000
-        end = g[4] * 3600 + g[5] * 60 + g[6] + g[7] / 1000
+        start = _vtt_seconds(m.groups()[:4])
+        end = _vtt_seconds(m.groups()[4:])
         lines = [ln for ln in block.splitlines()
-                 if "-->" not in ln and ln.strip() and not ln.strip().isdigit()]
-        text = re.sub(r"\s+", " ",
-                      re.sub(r"<[^>]+>", "", " ".join(lines))).strip()
-        if not text:
+                 if "-->" not in ln and ln.strip()
+                 and not ln.strip().isdigit()]
+        if lines:
+            blocks.append((start, end, lines))
+
+    words = []  # [onset, kata]
+    has_tags = any(tag_re.search(ln) for _, _, lines in blocks
+                   for ln in lines)
+    if has_tags:
+        for start, end, lines in blocks:
+            for ln in lines:
+                if not tag_re.search(ln):
+                    continue  # baris polos = pengulangan rolling
+                # Pecah baris pada tag waktu: potongan pertama mulai
+                # di waktu cue, potongan berikutnya di waktu tag-nya.
+                parts = tag_re.split(ln)
+                # parts: [teks, h,m,s,ms, teks, h,m,s,ms, teks, ...]
+                onset = start
+                for i in range(0, len(parts), 5):
+                    text = re.sub(r"<[^>]+>", "", parts[i])
+                    for w in text.split():
+                        w = _clean_word(w)
+                        if w:
+                            words.append([onset, w])
+                    if i + 4 < len(parts):
+                        onset = _vtt_seconds(parts[i + 1:i + 5])
+    else:
+        prev_words = []
+        for start, end, lines in blocks:
+            text = re.sub(r"\s+", " ", re.sub(
+                r"<[^>]+>", "", " ".join(lines))).strip()
+            cur = [_clean_word(w) for w in text.split()]
+            cur = [w for w in cur if w]
+            if not cur:
+                continue
+            # Kata baru = ekor cur setelah tumpang-tindih terpanjang
+            # dengan kata-kata cue sebelumnya (rolling caption).
+            overlap = 0
+            for k in range(min(len(prev_words), len(cur)), 0, -1):
+                if prev_words[-k:] == cur[:k]:
+                    overlap = k
+                    break
+            new = cur[overlap:]
+            prev_words = cur
+            if not new:
+                continue
+            span = max(end - start, 0.1)
+            for j, w in enumerate(new):
+                onset = start + span * (overlap + j) / len(cur)
+                words.append([onset, w])
+
+    if has_tags:
+        # Kata yang hanya muncul di baris polos (versi final rolling,
+        # mis. "utama." setelah "di channel") sebelumnya hilang.
+        # Bangun transkrip polos lengkap, sejajarkan ke kata bertag,
+        # sisipkan kata hilang dengan onset interpolasi tetangganya.
+        import difflib
+        plain = []
+        prev = []
+        for start, end, lines in blocks:
+            for ln in lines:
+                if tag_re.search(ln):
+                    continue
+                cur = [_clean_word(w) for w in
+                       re.sub(r"<[^>]+>", "", ln).split()]
+                cur = [w for w in cur if w]
+                if not cur:
+                    continue
+                overlap = 0
+                for k in range(min(len(prev), len(cur)), 0, -1):
+                    if prev[-k:] == cur[:k]:
+                        overlap = k
+                        break
+                plain += [(w, start) for w in cur[overlap:]]
+                prev = cur
+        def _n(w):
+            return re.sub(r"[^a-z0-9]", "", w.lower())
+        tagged = sorted(words, key=lambda x: x[0])
+        sm = difflib.SequenceMatcher(
+            None, [_n(w) for _, w in tagged],
+            [_n(w) for w, _ in plain],
+            autojunk=False)
+        merged = []
+        for tag, i1, i2, j1, j2 in sm.get_opcodes():
+            if tag == "equal":
+                merged += tagged[i1:i2]
+            elif tag in ("insert", "replace"):
+                # kata polos hilang: onset di antara tetangga bertag
+                before = tagged[i1 - 1][0] if i1 > 0 else None
+                after = tagged[i2][0] if i2 < len(tagged) else None
+                new_words = plain[j1:j2]
+                # replace: kata bertag tetap dipakai bila mirip awalannya
+                if tag == "replace" and i2 > i1:
+                    merged += tagged[i1:i2]
+                    new_words = [w for w in new_words
+                                 if _n(w[0]) not in
+                                 [_n(x[1]) for x in tagged[i1:i2]]]
+                for k, (w, plain_start) in enumerate(new_words):
+                    if before is not None and after is not None:
+                        onset = before + (after - before) * \
+                            (k + 1) / (len(new_words) + 1)
+                    elif before is not None:
+                        onset = before + 0.25 * (k + 1)
+                    elif after is not None:
+                        onset = max(0.0, after - 0.25 *
+                                    (len(new_words) - k))
+                    else:
+                        onset = 0.25 * k
+                    # kata polos muncul di bloknya sendiri; onset
+                    # tidak boleh melewati awal blok itu +0,5 dtk
+                    onset = min(onset, plain_start + 0.5)
+                    if before is not None:
+                        onset = max(onset, before + 0.05)
+                    merged.append([onset, w])
+            elif tag == "delete":
+                merged += tagged[i1:i2]
+        if merged:
+            words = merged
+
+    # Urutkan, buang duplikat persis (kata+onset sama dari pengulangan),
+    # lalu end kata = onset kata berikut (dibatasi maks 1 detik agar
+    # jeda diam tidak membuat caption menggantung).
+    words.sort(key=lambda x: x[0])
+    deduped = []
+    for onset, w in words:
+        if deduped and deduped[-1][1] == w \
+                and abs(deduped[-1][0] - onset) < 0.05:
             continue
-        if cues and text.startswith(cues[-1][2]):
-            cues[-1][1], cues[-1][2] = end, text
-            continue
-        if cues and cues[-1][2].endswith(text):
-            cues[-1][1] = end
-            continue
-        cues.append([start, end, text])
+        if deduped and onset < deduped[-1][0]:
+            onset = deduped[-1][0]
+        deduped.append([onset, w])
+    cues = []
+    for i, (onset, w) in enumerate(deduped):
+        nxt = deduped[i + 1][0] if i + 1 < len(deduped) else onset + 0.5
+        end = min(max(nxt, onset + 0.12), onset + 1.0)
+        cues.append([round(onset, 3), round(end, 3), w])
     return cues
 
 
-def transcribe_whisper(video_path):
+def transcribe_whisper(video_path, language=None):
     """faster-whisper small CPU int8; audio via ffmpeg PCM float32 16kHz."""
     import numpy as np
     from faster_whisper import WhisperModel
@@ -165,11 +331,93 @@ def transcribe_whisper(video_path):
     if audio.size == 0:
         raise RuntimeError("Audio kosong — video sumber tidak punya trek audio?")
     model = WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8")
-    segments, _ = model.transcribe(audio, vad_filter=True)
-    cues = [[float(s.start), float(s.end), s.text.strip()]
-            for s in segments if s.text.strip()]
+    # Bahasa dari pengaturan project (id/en); selain itu auto-detect.
+    lang = language if language in ("id", "en") else None
+    segments, _ = model.transcribe(audio, vad_filter=True, language=lang,
+                                   word_timestamps=True)
+    cues = []
+    for s in segments:
+        seg_words = getattr(s, "words", None) or []
+        if seg_words:
+            for w in seg_words:
+                text = _clean_word(w.word)
+                if text:
+                    cues.append([round(float(w.start), 3),
+                                 round(float(w.end), 3), text])
+        elif s.text.strip():
+            cues.append([float(s.start), float(s.end), s.text.strip()])
     if not cues:
         raise RuntimeError("Whisper tidak menemukan ucapan di video ini.")
+    return cues
+
+
+def align_cues_to_whisper(cues, whisper_cues):
+    """Geser onset cue VTT ke onset Whisper untuk kata yang cocok.
+
+    Teks tetap dari VTT (ASR YouTube lebih paham konteks), timing
+    dari audio klip sendiri. Hanya diterapkan bila >=40% kata cocok;
+    selain itu cue asli dikembalikan (mis. audio game menenggelamkan
+    suara pembicara sehingga Whisper berhalusinasi).
+    Return (cues, rasio_cocok).
+    """
+    import difflib
+    def _n(w):
+        return re.sub(r"[^a-z0-9]", "", w.lower())
+    a = [_n(t) for _, _, t in cues]
+    b = [_n(t) for _, _, t in whisper_cues]
+    if not a or not b:
+        return cues, 0.0
+    sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
+    out = [list(c) for c in cues]
+    matched = 0
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag != "equal":
+            continue
+        for k in range(i2 - i1):
+            ws, we, _ = whisper_cues[j1 + k]
+            # hanya geser bila masuk akal (<1,5 dtk dari VTT)
+            if abs(ws - out[i1 + k][0]) <= 1.5:
+                dur = max(out[i1 + k][1] - out[i1 + k][0], 0.12)
+                out[i1 + k][0] = round(ws, 3)
+                out[i1 + k][1] = round(max(we, ws + min(dur, 1.0)), 3)
+                matched += 1
+    ratio = matched / len(cues)
+    if ratio < 0.4:
+        return cues, ratio
+    out.sort(key=lambda c: c[0])
+    for i in range(1, len(out)):
+        if out[i][0] < out[i - 1][0]:
+            out[i][0] = out[i - 1][0]
+        if out[i][1] <= out[i][0]:
+            out[i][1] = out[i][0] + 0.12
+    return out, ratio
+
+
+def transcribe_range(video_path, start, end, language=None):
+    """Whisper word timestamps hanya untuk rentang klip (relatif)."""
+    import numpy as np
+    from faster_whisper import WhisperModel
+    proc = subprocess.run(
+        ["ffmpeg", "-v", "error", "-ss", str(start), "-t",
+         str(end - start), "-i", str(video_path),
+         "-vn", "-ac", "1", "-ar", "16000", "-f", "f32le", "-"],
+        capture_output=True)
+    audio = np.frombuffer(proc.stdout, dtype=np.float32)
+    if audio.size == 0:
+        return []
+    model = WhisperModel(WHISPER_MODEL, device="cpu",
+                         compute_type="int8")
+    lang = language if language in ("id", "en") else None
+    segments, _ = model.transcribe(
+        audio, vad_filter=True, language=lang, word_timestamps=True,
+        condition_on_previous_text=False)
+    cues = []
+    for seg in segments:
+        for w in (getattr(seg, "words", None) or []):
+            text = _clean_word(w.word)
+            if text:
+                cues.append([round(float(w.start), 3),
+                             round(float(w.end), 3), text])
     return cues
 
 
@@ -178,17 +426,20 @@ def transcribe_whisper(video_path):
 # dari provider bgutil yang jalan sebagai service container di workflow
 # (127.0.0.1:4416) + plugin bgutil-ytdlp-pot-provider di requirements.
 # Client mweb di depan karena PO token paling efektif di client itu;
-# sisanya fallback. Tanpa cookies.
+# sisanya fallback. Cookies akun cadangan (secret YT_COOKIES -> file
+# YT_COOKIES_FILE) ditambah bila tersedia: IP datacenter GitHub paling
+# sering kena cek bot, cookies + PO token peluang lolosnya paling besar.
 YT_EXTRACTOR_ARGS = "youtube:player_client=mweb,web_safari,tv,android_vr"
 POT_EXTRACTOR_ARGS = "youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416"
+YT_FORMAT = ("bv*[height<=720][vcodec^=avc1]+ba[ext=m4a]/"
+             "bv*[height<=720]+ba/b[height<=720]/b")
+# Sumber lebih dari 2 jam tidak diunduh utuh: analisis dari VTT,
+# lalu hanya potongan tiap momen yang diunduh (--download-sections).
+LONG_SOURCE_SECONDS = 2 * 60 * 60
 
 
-def download(url, work):
-    """Unduh maks 720p + subtitle otomatis. Return (video_path, cues|None).
-
-    Satu panggilan yt-dlp mengambil video sekaligus subtitle, jadi
-    extractor-args anti-bot-block berlaku untuk keduanya.
-    """
+def ytdlp_cmd():
+    """Perintah dasar yt-dlp: extractor-args + PO token + cookies."""
     import shlex
     cmd = [sys.executable, "-m", "yt_dlp", "--no-playlist",
            "--ignore-errors"]  # subtitle 429 tidak boleh membatalkan video
@@ -199,10 +450,52 @@ def download(url, work):
     # YTDLP_EXTRA_ARGS=--no-check-certificates).
     if os.environ.get("YTDLP_NO_POT") != "1":
         cmd += ["--extractor-args", POT_EXTRACTOR_ARGS]
+    cookies = os.environ.get("YT_COOKIES_FILE", "")
+    if cookies and Path(cookies).is_file() \
+            and Path(cookies).stat().st_size > 0:
+        cmd += ["--cookies", cookies]
     cmd += shlex.split(os.environ.get("YTDLP_EXTRA_ARGS", ""))
-    cmd += [
-           "-f", "bv*[height<=720][vcodec^=avc1]+ba[ext=m4a]/"
-                 "bv*[height<=720]+ba/b[height<=720]/b",
+    return cmd
+
+
+def _cues_from_vtts(work):
+    for vtt in sorted(work.glob("source.*.vtt")):
+        cues = parse_vtt(vtt)
+        if cues:
+            return cues
+    return None
+
+
+def probe_source(url, work):
+    """Ambil durasi + subtitle saja (tanpa video).
+
+    Return (duration_seconds|None, cues|None). Dipakai untuk memutuskan
+    jalur potongan pada video panjang sebelum unduh utuh yang boros.
+    """
+    cmd = ytdlp_cmd() + [
+        "--skip-download", "--write-auto-subs", "--write-subs",
+        "--sub-langs", "id.*,en.*", "--sub-format", "vtt",
+        "--print", "%(duration)s",
+        "-o", str(work / "source.%(ext)s"), url]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    duration = None
+    for line in reversed(r.stdout.splitlines()):
+        try:
+            duration = float(line.strip())
+            break
+        except ValueError:
+            continue
+    return duration, _cues_from_vtts(work)
+
+
+def download(url, work):
+    """Unduh maks 720p + subtitle otomatis. Return (video_path, cues|None).
+
+    Satu panggilan yt-dlp mengambil video sekaligus subtitle, jadi
+    extractor-args anti-bot-block berlaku untuk keduanya.
+    """
+    cmd = ytdlp_cmd() + [
+           "-f", YT_FORMAT,
            "--merge-output-format", "mp4",
            "--write-auto-subs", "--write-subs",
            "--sub-langs", "id.*,en.*", "--sub-format", "vtt",
@@ -212,12 +505,22 @@ def download(url, work):
         [p for p in work.glob("source.*") if p.suffix != ".vtt"]
     if not videos:
         raise RuntimeError(f"yt-dlp gagal mengunduh: {r.stderr[-500:]}")
-    cues = None
-    for vtt in sorted(work.glob("source.*.vtt")):
-        cues = parse_vtt(vtt)
-        if cues:
-            break
-    return videos[0], cues
+    return videos[0], _cues_from_vtts(work)
+
+
+def download_section(url, start, end, dest):
+    """Unduh hanya potongan start-end detik (video panjang)."""
+    cmd = ytdlp_cmd() + [
+        "--download-sections", f"*{start}-{end}",
+        "--force-keyframes-at-cuts",
+        "-f", YT_FORMAT,
+        "--merge-output-format", "mp4",
+        "-o", str(dest), url]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if not dest.exists() or dest.stat().st_size == 0:
+        raise RuntimeError(f"unduh potongan {start}-{end} gagal: "
+                           f"{r.stderr[-400:]}")
+    return dest
 
 
 # --------------------------------------------------------------- analisis
@@ -271,15 +574,21 @@ def _score_window(cues, start, end):
 
 
 def _make_hook(cues, start, end):
+    # Cue kini per kata: nilai jendela 6 kata berurutan, bukan cue utuh.
+    words = _cue_words(cues, start, end)
     best, best_score = "", -1
-    for s, e, t in cues:
-        if e <= start or s >= end:
-            continue
-        sc, _ = _score_window([(s, e, t)], s, e)
-        if sc > best_score and len(t.split()) >= 3:
-            best, best_score = t, sc
-    words = re.sub(r"\[.*?\]", "", best).strip(" ,.").split()
-    return " ".join(words[:6]).upper() or "MOMEN TERBAIK"
+    for i in range(len(words)):
+        window = words[i:i + 6]
+        if len(window) < 3:
+            break
+        text = " ".join(w[2] for w in window)
+        sc, _ = _score_window(
+            [(window[0][0], window[-1][1], text)],
+            window[0][0], window[-1][1])
+        if sc > best_score:
+            best, best_score = text, sc
+    words_out = re.sub(r"\[.*?\]", "", best).strip(" ,.").split()
+    return " ".join(words_out[:6]).upper() or "MOMEN TERBAIK"
 
 
 def _keywords(cues, start, end):
@@ -338,30 +647,76 @@ def _srt_time(t):
             f"{int(t % 60):02d},{ms:03d}")
 
 
-def phrases(cues, start, end):
-    """Frasa caption 2–4 kata, waktu proporsional per kata."""
-    out = []
+def _cue_words(cues, start, end):
+    """Ledakkan cue jadi kata [onset, end, kata] di rentang klip.
+
+    Cue per kata (VTT bertag/Whisper) memakai waktu aslinya; cue
+    multi-kata lama diinterpolasi di dalam cue-nya saja sebagai
+    fallback. Kata yang mulai sebelum klip tapi masih terdengar di
+    awal klip ikut ditampilkan dari detik 0 klip.
+    """
+    words = []
     for s, e, t in cues:
         if e <= start or s >= end:
             continue
         t = re.sub(r"\[.*?\]", "", t).strip()
         if not t:
             continue
-        s, e = max(s, start), min(e, end)
-        words = t.replace("\n", " ").split()
-        chunks = [words[i:i + 4] for i in range(0, len(words), 4)]
-        if len(chunks) > 1 and len(chunks[-1]) == 1:
-            chunks[-2] += chunks[-1]
-            chunks.pop()
-        total = sum(len(c) for c in chunks)
-        cur = s
-        for c in chunks:
-            dur = (e - s) * len(c) / total
-            txt = " ".join(c).strip(" ,.")
-            if txt:
-                out.append((cur, cur + dur, txt))
-            cur += dur
-    return out
+        parts = t.replace("\n", " ").split()
+        if len(parts) == 1:
+            words.append([max(s, start), min(e, end), parts[0]])
+        else:
+            span = max(e - s, 0.1)
+            for j, w in enumerate(parts):
+                ws = s + span * j / len(parts)
+                we = s + span * (j + 1) / len(parts)
+                if we <= start or ws >= end:
+                    continue
+                words.append([max(ws, start), min(we, end), w])
+    words.sort(key=lambda x: x[0])
+    return words
+
+
+def phrases(cues, start, end):
+    """Frasa caption 2–4 kata dari waktu kata ASLI.
+
+    Frasa mulai tepat saat kata pertamanya diucapkan dan selesai
+    saat kata terakhirnya selesai — bukan pembagian proporsional
+    yang membuat caption delay. Kelompok diputus pada tanda baca
+    akhir, jeda diam >0,8 dtk, durasi >2,2 dtk, atau 4 kata.
+    Hasil urut, tidak overlap mundur, di dalam [start, end].
+    """
+    words = _cue_words(cues, start, end)
+    groups, cur = [], []
+    for w in words:
+        if cur:
+            gap = w[0] - cur[-1][1]
+            if len(cur) >= 4 or gap > 0.8 \
+                    or w[1] - cur[0][0] > 2.2 \
+                    or cur[-1][2].rstrip("\"'”’)]").endswith((".", "?", "!")):
+                groups.append(cur)
+                cur = []
+        cur.append(w)
+    if cur:
+        # Kata tunggal sisa digabung ke frasa sebelumnya bila jedanya
+        # kecil, supaya tidak ada caption 1 kata yang berkedip.
+        if len(cur) == 1 and groups and len(groups[-1]) < 5 \
+                and cur[0][0] - groups[-1][-1][1] <= 0.8:
+            groups[-1] += cur
+        else:
+            groups.append(cur)
+    out = []
+    for g in groups:
+        s = max(g[0][0], start)
+        e = min(max(g[-1][1], s + 0.2), end)
+        txt = " ".join(w[2] for w in g).strip(" ,")
+        if txt and e > s:
+            out.append([s, e, txt])
+    # Rapikan overlap: frasa tidak boleh melewati awal frasa berikut.
+    for i in range(len(out) - 1):
+        if out[i][1] > out[i + 1][0]:
+            out[i][1] = max(out[i][0] + 0.1, out[i + 1][0])
+    return [(s, e, t) for s, e, t in out if e > s]
 
 
 def _highlight(text, keys):
@@ -396,10 +751,45 @@ def write_ass(path, cues, moment):
         "MarginV, Effect, Text",
         f"Dialogue: 1,{_ass_time(0)},{_ass_time(end - start)},Hook,,0,0,0,,{hook}",
     ]
-    for s, e, t in phrases(cues, start, end):
-        txt = _highlight(t.upper(), moment.get("keywords", []))
-        lines.append(r"Dialogue: 0,%s,%s,Cap,,0,0,0,,{\pos(540,1520)}%s"
-                     % (_ass_time(s - start), _ass_time(e - start), txt))
+    # Highlight kata-per-kata mengikuti onset asli tiap kata,
+    # supaya caption terasa pas dengan suara (bukan frasa statis
+    # yang muncul utuh sebelum semua katanya diucapkan).
+    words = _cue_words(cues, start, end)
+    groups, cur = [], []
+    for w in words:
+        if cur:
+            gap = w[0] - cur[-1][1]
+            if len(cur) >= 4 or gap > 0.8 \
+                    or w[1] - cur[0][0] > 2.2 \
+                    or cur[-1][2].rstrip("\"'”’)]").endswith(
+                        (".", "?", "!")):
+                groups.append(cur)
+                cur = []
+        cur.append(w)
+    if cur:
+        if len(cur) == 1 and groups and len(groups[-1]) < 5 \
+                and cur[0][0] - groups[-1][-1][1] <= 0.8:
+            groups[-1] += cur
+        else:
+            groups.append(cur)
+    for g in groups:
+        g_start, g_end = g[0][0], min(max(g[-1][1], g[0][0] + 0.2), end)
+        for idx, w in enumerate(g):
+            ev_start = w[0] if idx else g_start
+            ev_end = g[idx + 1][0] if idx + 1 < len(g) else g_end
+            if ev_end <= ev_start:
+                ev_end = ev_start + 0.08
+            parts = []
+            for j, gw in enumerate(g):
+                txt = gw[2].upper().replace("{", "").replace("}", "")
+                if j == idx:
+                    txt = r"{\c&H0000FFFF&}" + txt + r"{\c&H00FFFFFF&}"
+                parts.append(txt)
+            lines.append(
+                r"Dialogue: 0,%s,%s,Cap,,0,0,0,,{\pos(540,1520)}%s"
+                % (_ass_time(ev_start - start),
+                   _ass_time(min(ev_end, end) - start),
+                   " ".join(parts)))
     Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -456,7 +846,9 @@ def parse_settings(project):
         duration = int(cfg.get("duration") or cfg.get("clip_duration") or 30)
     except (TypeError, ValueError):
         duration = 30
-    return max(1, min(count, 20)), max(5, min(duration, 180))
+    language = cfg.get("subtitle_language")
+    return (max(1, min(count, 20)), max(5, min(duration, 180)),
+            language if language in ("id", "en") else None)
 
 
 def process(sb, job):
@@ -465,19 +857,43 @@ def process(sb, job):
         raise RuntimeError(f"Project {job['project_id']} tidak ditemukan.")
     project = projects[0]
     url = project.get("sumber_url")
-    if not url:
-        raise RuntimeError("Project tidak punya sumber_url "
-                           "(upload file belum didukung worker).")
-    count, duration = parse_settings(project)
+    storage_path = project.get("storage_path")
+    if not url and not storage_path:
+        raise RuntimeError("Project tidak punya sumber_url maupun "
+                           "storage_path (file upload).")
+    count, duration, language = parse_settings(project)
     sb.patch(f"/projects?id=eq.{project['id']}", {"status": "processing"})
 
     with tempfile.TemporaryDirectory(prefix="clipgen-") as tmp:
         work = Path(tmp)
-        set_stage(sb, job, "mengunduh video sumber")
-        video, cues = download(url, work)
+        if storage_path:
+            # Sumber dari upload user di bucket privat 'videos'.
+            set_stage(sb, job, "mengunduh file upload dari Storage")
+            ext = Path(storage_path).suffix.lower() or ".mp4"
+            if ext not in (".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v"):
+                ext = ".mp4"
+            video = sb.download("videos", storage_path,
+                                work / f"source{ext}")
+            cues = None  # file upload tidak punya subtitle otomatis
+        long_source = False
+        if not storage_path:
+            set_stage(sb, job, "memeriksa durasi + subtitle sumber")
+            src_duration, cues = probe_source(url, work)
+            if src_duration and src_duration > LONG_SOURCE_SECONDS \
+                    and cues:
+                # Video >2 jam: jangan unduh utuh. Analisis dari VTT,
+                # tiap momen diunduh per potongan di loop render.
+                long_source = True
+                video = None
+                log(f"sumber panjang {src_duration:.0f} dtk: "
+                    "jalur potongan per momen")
+            else:
+                set_stage(sb, job, "mengunduh video sumber")
+                video, dl_cues = download(url, work)
+                cues = cues or dl_cues
         if not cues:
             set_stage(sb, job, "transkrip Whisper")
-            cues = transcribe_whisper(video)
+            cues = transcribe_whisper(video, language)
         set_stage(sb, job, "analisis momen")
         moments = find_moments(cues, duration, count)
         if not moments:
@@ -489,7 +905,48 @@ def process(sb, job):
                           moment["hook"]).strip("-")[:40] or "klip"
             name = f"{i:02d}_{slug}"
             out = work / f"{name}.mp4"
-            render_clip(video, cues, moment, out, work)
+            clip_cues = cues
+            clip_video, clip_moment = video, moment
+            if long_source:
+                # Unduh potongan momen ini saja; cue + momen digeser
+                # relatif ke awal potongan untuk render.
+                section = work / f"section{i}.mp4"
+                download_section(url, moment["start"], moment["end"],
+                                 section)
+                clip_video = section
+                clip_moment = dict(
+                    moment, start=0.0,
+                    end=moment["end"] - moment["start"])
+                clip_cues = [[s - moment["start"],
+                              e - moment["start"], t]
+                             for s, e, t in cues
+                             if e > moment["start"]
+                             and s < moment["end"]]
+            if url:
+                # Timing caption dari audio klip sendiri (Whisper),
+                # teks tetap VTT; fallback VTT bila cocok <40%.
+                try:
+                    rel = [[s - moment["start"], e - moment["start"], t]
+                           for s, e, t in cues
+                           if e > moment["start"]
+                           and s < moment["end"]]
+                    if long_source:
+                        wc = transcribe_range(
+                            clip_video, 0,
+                            moment["end"] - moment["start"], language)
+                    else:
+                        wc = transcribe_range(video, moment["start"],
+                                              moment["end"], language)
+                    aligned, ratio = align_cues_to_whisper(rel, wc)
+                    log(f"align klip {i}: {ratio:.0%} kata cocok")
+                    if ratio >= 0.4:
+                        clip_cues = aligned if long_source else [
+                            [s + moment["start"],
+                             e + moment["start"], t]
+                            for s, e, t in aligned]
+                except Exception as exc:  # jangan gagalkan job
+                    log(f"align klip {i} dilewati: {exc}")
+            render_clip(clip_video, clip_cues, clip_moment, out, work)
             base = f"{job['user_id']}/{project['id']}/{name}"
             mp4_path = sb.upload("clips", f"{base}.mp4", out, "video/mp4")
             srt_path = sb.upload("clips", f"{base}.srt",
@@ -520,11 +977,17 @@ def main():
         log("1. GET jobs status queued/failed tertua, limit 1 (service key)")
         log("2. Klaim atomik PATCH status=processing "
             "(kondisional status terbaca; failed = retry)")
-        log("3. Baca projects.sumber_url + pengaturan clip_count/duration")
-        log("4. yt-dlp unduh maks 720p + subtitle otomatis id/en, "
+        log("3. Baca projects.sumber_url/storage_path + pengaturan "
+            "clip_count/duration/subtitle_language")
+        log("4. URL: probe durasi+subtitle; sumber >2 jam diunduh per "
+            "potongan momen, selain itu unduh utuh maks 720p + subtitle "
+            "otomatis id/en, "
             f"--extractor-args {YT_EXTRACTOR_ARGS} "
-            f"--extractor-args {POT_EXTRACTOR_ARGS}")
-        log(f"5. Tanpa subtitle: faster-whisper '{WHISPER_MODEL}' CPU int8")
+            f"--extractor-args {POT_EXTRACTOR_ARGS} "
+            "--cookies $YT_COOKIES_FILE (bila secret YT_COOKIES ada); "
+            "upload: unduh file dari bucket privat 'videos'")
+        log(f"5. Tanpa subtitle: faster-whisper '{WHISPER_MODEL}' CPU int8 "
+            "(bahasa id/en dari pengaturan, selain itu auto)")
         log("6. Analisis momen heuristik (skor viral 40-100 + alasan)")
         log("7. Render 1080x1920 blur bg + hook + caption, audio -14 LUFS")
         log("8. Upload MP4+SRT ke bucket clips: "
