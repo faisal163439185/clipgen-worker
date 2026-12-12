@@ -37,6 +37,14 @@ jobs:
           cache: pip
           cache-dependency-path: requirements.txt
 
+      # Deno = JS runtime wajib yt-dlp untuk EJS challenge solver
+      # (n-sig/SABR). Tanpa ini format mweb di-skip dan unduhan gagal
+      # "page needs to be reloaded". Solver-nya dari yt-dlp-ejs
+      # (ekstra default) + --remote-components ejs:github di worker.
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
       - name: Install ffmpeg + font caption
         run: |
           sudo apt-get update -qq
@@ -50,6 +58,13 @@ jobs:
 
       - name: Install dependensi Python
         run: pip install -r requirements.txt
+
+      - name: Verifikasi yt-dlp + Deno + EJS
+        run: |
+          deno --version
+          yt-dlp --version
+          yt-dlp --js-runtimes deno --remote-components ejs:github --help >/dev/null
+          python -c "import yt_dlp_ejs; print('yt-dlp-ejs terpasang')"
 
       - name: Tunggu provider PO Token siap
         run: |
