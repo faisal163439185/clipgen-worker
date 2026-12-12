@@ -444,6 +444,9 @@ YT_FORMAT = ("bv*[height<=720][vcodec^=avc1]+ba[ext=m4a]/"
 # Sumber lebih dari 2 jam tidak diunduh utuh: analisis dari VTT,
 # lalu hanya potongan tiap momen yang diunduh (--download-sections).
 LONG_SOURCE_SECONDS = 2 * 60 * 60
+# Mode download: video utuh maks sesuai pilihan (144-1080p); tolak jujur di atas 500 MB
+# (batas storage/bandwidth) dengan pesan jelas, bukan gagal diam-diam.
+MAX_DOWNLOAD_BYTES = 500 * 1024 * 1024
 
 
 def ytdlp_cmd():
@@ -522,6 +525,95 @@ def download(url, work):
     if not videos:
         raise RuntimeError(f"yt-dlp gagal mengunduh: {r.stderr[-500:]}")
     return videos[0], _cues_from_vtts(work)
+
+
+def media_duration(path):
+    """Durasi detik via ffprobe; None bila tidak terbaca."""
+    r = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+         "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
+        capture_output=True, text=True)
+    try:
+        return float(r.stdout.strip())
+    except ValueError:
+        return None
+
+
+ALLOWED_HEIGHTS = (144, 240, 360, 480, 720, 1080)
+
+
+def yt_format(max_height):
+    h = max_height if max_height in ALLOWED_HEIGHTS else 720
+    return (f"bv*[height<={h}][vcodec^=avc1]+ba[ext=m4a]/"
+            f"bv*[height<={h}]+ba/b[height<={h}]/b")
+
+
+def download_full(url, work, max_height=720):
+    """Unduh video UTUH maks max_height (mode download). Return path MP4.
+
+    --max-filesize menghentikan unduhan yang ukurannya diketahui
+    melebihi 500 MB; ukuran akhir tetap dicek manual karena estimasi
+    yt-dlp tidak selalu tersedia (format gabungan video+audio).
+    """
+    cmd = ytdlp_cmd() + [
+           "-f", yt_format(max_height),
+           "--merge-output-format", "mp4",
+           "--max-filesize", f"{MAX_DOWNLOAD_BYTES // (1024 * 1024)}M",
+           "-o", str(work / "full.%(ext)s"), url]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    videos = sorted(work.glob("full.mp4")) or \
+        [p for p in work.glob("full.*") if p.suffix != ".part"]
+    videos = [v for v in videos if v.stat().st_size > 0]
+    if not videos:
+        raise RuntimeError(
+            "Full-video download failed or the video is larger than "
+            f"the {MAX_DOWNLOAD_BYTES // (1024 * 1024)} MB limit: "
+            f"{r.stderr[-400:]}")
+    video = videos[0]
+    size = video.stat().st_size
+    if size > MAX_DOWNLOAD_BYTES:
+        raise RuntimeError(
+            f"Full video is {size / (1024 * 1024):.0f} MB, over the "
+            f"{MAX_DOWNLOAD_BYTES // (1024 * 1024)} MB download limit. "
+            "Try a shorter video or use AI Auto / Manual Cut instead.")
+    return video
+
+
+def process_download(sb, job, project):
+    """Mode download: unduh utuh -> bucket clips -> 1 baris clips."""
+    url = project.get("sumber_url")
+    if not url:
+        raise RuntimeError("Full-video download needs a video URL.")
+    with tempfile.TemporaryDirectory(prefix="clipgen-") as tmp:
+        work = Path(tmp)
+        cfg = project.get("pengaturan") or {}
+        max_height = cfg.get("max_height") or 720
+        set_stage(sb, job, f"mengunduh video utuh (maks {max_height}p)")
+        video = download_full(url, work, max_height)
+        duration = media_duration(video)
+        title = str(project.get("judul") or "Full video").strip()[:120]
+        slug = re.sub(r"[^A-Za-z0-9]+", "-", title).strip("-")[:40] \
+            or "full-video"
+        base = f"{job['user_id']}/{project['id']}/00_{slug}-FULL"
+        set_stage(sb, job, "mengunggah video utuh ke Library")
+        mp4_path = sb.upload("clips", f"{base}.mp4", video, "video/mp4")
+        sb.insert("clips", {
+            "project_id": project["id"], "user_id": job["user_id"],
+            "judul": title, "hook": "FULL VIDEO",
+            "mulai_detik": 0, "selesai_detik": duration,
+            "durasi_detik": duration, "viral_score": None,
+            "kategori": "Download",
+            "alasan": f"Full video download (max {max_height}p)",
+            "storage_path": mp4_path, "srt_path": None})
+        log(f"download utuh selesai: {mp4_path} "
+            f"({video.stat().st_size / (1024 * 1024):.1f} MB, "
+            f"durasi {duration})")
+    sb.patch(f"/projects?id=eq.{project['id']}",
+             {"status": "done", "updated_at": now_iso()})
+    sb.patch(f"/jobs?id=eq.{job['id']}",
+             {"status": "done", "tahap": "selesai",
+              "selesai_pada": now_iso(), "error": None})
+    log(f"job {job['id']} done: download utuh")
 
 
 def download_section(url, start, end, dest):
@@ -891,6 +983,9 @@ def process(sb, job):
                 or not 5 <= manual_end - manual_start <= 180:
             raise RuntimeError("Rentang manual harus 5-180 detik, selesai>mulai.")
     sb.patch(f"/projects?id=eq.{project['id']}", {"status": "processing"})
+    if cfg.get("mode") == "download":
+        process_download(sb, job, project)
+        return
 
     with tempfile.TemporaryDirectory(prefix="clipgen-") as tmp:
         work = Path(tmp)
