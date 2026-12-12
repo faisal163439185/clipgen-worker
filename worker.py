@@ -449,25 +449,92 @@ LONG_SOURCE_SECONDS = 2 * 60 * 60
 MAX_DOWNLOAD_BYTES = 500 * 1024 * 1024
 
 
-def ytdlp_cmd():
-    """Perintah dasar yt-dlp: extractor-args + PO token + cookies."""
+# SUPPORT ALL URL: semua situs yang didukung yt-dlp (1.000+ extractor):
+# YouTube, TikTok, Instagram, Facebook, X, Vimeo, Twitch, Dailymotion, dll.
+# Argumen khusus YouTube (player_client/PO token/EJS) HANYA untuk YouTube;
+# platform lain memakai extractor bawaannya. Sebagian situs (Instagram/
+# Facebook/X/TikTok tertentu) bisa meminta login -> error jujur per platform.
+PLATFORMS = [
+    ("YouTube", ("youtube.com", "youtu.be", "youtube-nocookie.com")),
+    ("TikTok", ("tiktok.com",)),
+    ("Instagram", ("instagram.com",)),
+    ("Facebook", ("facebook.com", "fb.watch", "fb.com")),
+    ("X", ("x.com", "twitter.com")),
+    ("Vimeo", ("vimeo.com",)),
+    ("Twitch", ("twitch.tv",)),
+    ("Dailymotion", ("dailymotion.com", "dai.ly")),
+    ("Reddit", ("reddit.com", "redd.it")),
+    ("SoundCloud", ("soundcloud.com",)),
+]
+
+def platform_of(url):
+    """Nama platform dari host URL; 'this site' bila tidak dikenal."""
+    try:
+        from urllib.parse import urlparse
+        host = (urlparse(str(url or "")).hostname or "").lower()
+    except Exception:
+        host = ""
+    for name, domains in PLATFORMS:
+        if any(host == d or host.endswith("." + d) for d in domains):
+            return name
+    return host or "this site"
+
+def friendly_download_error(url, stderr, what="download"):
+    """Pesan error jujur per platform, bukan dump stderr mentah."""
+    platform = platform_of(url)
+    text = str(stderr or "")
+    low = text.lower()
+    if any(k in low for k in ("sign in", "login", "log in", "cookies",
+                              "authentication", "not a bot", "confirm your age",
+                              "age-restricted", "private", "followers only",
+                              "this account is private")):
+        return (f"{platform} requires login for this video, so CLIPGEN "
+                "could not access it. Try a public video link, or upload "
+                "the file instead.")
+    if any(k in low for k in ("unsupported url", "no suitable extractor",
+                              "unable to extract", "unsupported site")):
+        return (f"This link from {platform} is not supported yet. "
+                "CLIPGEN supports YouTube, TikTok, Instagram, Facebook, "
+                "X, Vimeo and 1,000+ sites via yt-dlp — try another "
+                "link or upload the file.")
+    if any(k in low for k in ("404", "not found", "unavailable",
+                              "removed", "deleted", "does not exist")):
+        return (f"This {platform} video was not found or is no longer "
+                "available. Check the link and try again.")
+    if any(k in low for k in ("geo", "country", "region", "blocked")):
+        return (f"This {platform} video is blocked in our server region. "
+                "Try another link or upload the file instead.")
+    tail = text.strip().splitlines()[-1][:220] if text.strip() else ""
+    return (f"Could not {what} this {platform} video. "
+            + (f"({tail}) " if tail else "")
+            + "Try again, another link, or upload the file.")
+
+
+def ytdlp_cmd(url=None):
+    """Perintah dasar yt-dlp untuk URL apa pun (1.000+ situs).
+
+    Extractor-args player_client + PO token + EJS hanya untuk YouTube;
+    platform lain (TikTok/IG/FB/X/Vimeo/dll) memakai extractor bawaannya.
+    """
+    is_youtube = platform_of(url) == "YouTube"
     import shlex
     cmd = [sys.executable, "-m", "yt_dlp", "--no-playlist",
            "--ignore-errors"]  # subtitle 429 tidak boleh membatalkan video
     # JS runtime untuk EJS challenge solver: Deno (workflow) utama,
     # Node cadangan lokal. Tanpa runtime, format SABR/n-sig gagal.
     import shutil
-    for runtime in ("deno", "node"):
-        if shutil.which(runtime):
-            cmd += ["--js-runtimes", runtime]
-            break
-    cmd += ["--remote-components", "ejs:github"]
-    if os.environ.get("YTDLP_NO_PLAYER_CLIENT") != "1":
-        cmd += ["--extractor-args", YT_EXTRACTOR_ARGS]
+    if is_youtube:
+        for runtime in ("deno", "node"):
+            if shutil.which(runtime):
+                cmd += ["--js-runtimes", runtime]
+                break
+        cmd += ["--remote-components", "ejs:github"]
+        if os.environ.get("YTDLP_NO_PLAYER_CLIENT") != "1":
+            cmd += ["--extractor-args", YT_EXTRACTOR_ARGS]
     # Provider PO token hanya ada di GitHub Actions; run lokal bisa
     # mematikannya (YTDLP_NO_POT=1) dan menambah argumen (mis.
     # YTDLP_EXTRA_ARGS=--no-check-certificates).
-    if os.environ.get("YTDLP_NO_POT") != "1":
+    if is_youtube and os.environ.get("YTDLP_NO_POT") != "1":
         cmd += ["--extractor-args", POT_EXTRACTOR_ARGS]
     cookies = os.environ.get("YT_COOKIES_FILE", "")
     if cookies and Path(cookies).is_file() \
@@ -491,7 +558,7 @@ def probe_source(url, work):
     Return (duration_seconds|None, cues|None). Dipakai untuk memutuskan
     jalur potongan pada video panjang sebelum unduh utuh yang boros.
     """
-    cmd = ytdlp_cmd() + [
+    cmd = ytdlp_cmd(url) + [
         "--skip-download", "--write-auto-subs", "--write-subs",
         "--sub-langs", "id.*,en.*", "--sub-format", "vtt",
         "--print", "%(duration)s",
@@ -513,7 +580,7 @@ def download(url, work):
     Satu panggilan yt-dlp mengambil video sekaligus subtitle, jadi
     extractor-args anti-bot-block berlaku untuk keduanya.
     """
-    cmd = ytdlp_cmd() + [
+    cmd = ytdlp_cmd(url) + [
            "-f", YT_FORMAT,
            "--merge-output-format", "mp4",
            "--write-auto-subs", "--write-subs",
@@ -523,7 +590,7 @@ def download(url, work):
     videos = sorted(work.glob("source.mp4")) or \
         [p for p in work.glob("source.*") if p.suffix != ".vtt"]
     if not videos:
-        raise RuntimeError(f"yt-dlp gagal mengunduh: {r.stderr[-500:]}")
+        raise RuntimeError(friendly_download_error(url, r.stderr))
     return videos[0], _cues_from_vtts(work)
 
 
@@ -555,7 +622,7 @@ def download_full(url, work, max_height=720):
     melebihi 500 MB; ukuran akhir tetap dicek manual karena estimasi
     yt-dlp tidak selalu tersedia (format gabungan video+audio).
     """
-    cmd = ytdlp_cmd() + [
+    cmd = ytdlp_cmd(url) + [
            "-f", yt_format(max_height),
            "--merge-output-format", "mp4",
            "--max-filesize", f"{MAX_DOWNLOAD_BYTES // (1024 * 1024)}M",
@@ -566,9 +633,9 @@ def download_full(url, work, max_height=720):
     videos = [v for v in videos if v.stat().st_size > 0]
     if not videos:
         raise RuntimeError(
-            "Full-video download failed or the video is larger than "
-            f"the {MAX_DOWNLOAD_BYTES // (1024 * 1024)} MB limit: "
-            f"{r.stderr[-400:]}")
+            friendly_download_error(url, r.stderr, "download")
+            + f" (Full-video limit: "
+            f"{MAX_DOWNLOAD_BYTES // (1024 * 1024)} MB.)")
     video = videos[0]
     size = video.stat().st_size
     if size > MAX_DOWNLOAD_BYTES:
@@ -618,7 +685,7 @@ def process_download(sb, job, project):
 
 def download_section(url, start, end, dest):
     """Unduh hanya potongan start-end detik (video panjang)."""
-    cmd = ytdlp_cmd() + [
+    cmd = ytdlp_cmd(url) + [
         "--download-sections", f"*{start}-{end}",
         "--force-keyframes-at-cuts",
         "-f", YT_FORMAT,
@@ -626,8 +693,7 @@ def download_section(url, start, end, dest):
         "-o", str(dest), url]
     r = subprocess.run(cmd, capture_output=True, text=True)
     if not dest.exists() or dest.stat().st_size == 0:
-        raise RuntimeError(f"unduh potongan {start}-{end} gagal: "
-                           f"{r.stderr[-400:]}")
+        raise RuntimeError(friendly_download_error(url, r.stderr))
     return dest
 
 
@@ -1011,7 +1077,7 @@ def process(sb, job):
                 log(f"sumber panjang {src_duration:.0f} dtk: "
                     "jalur potongan per momen")
             else:
-                set_stage(sb, job, "mengunduh video sumber")
+                set_stage(sb, job, f"mengunduh video {platform_of(url)}")
                 video, dl_cues = download(url, work)
                 cues = cues or dl_cues
         if manual and long_source and not cues:
