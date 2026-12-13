@@ -4,7 +4,7 @@ on:
   schedule:
     # Tiap 10 menit (UTC). Jadwal GitHub bisa terlambat beberapa menit
     # saat beban tinggi — itu normal untuk tier gratis.
-    - cron: "*/10 * * * *"
+    - cron: "*/5 * * * *"
   workflow_dispatch: {}
 
 # Satu run pada satu waktu: antrean diproses berurutan, tidak tabrakan.
