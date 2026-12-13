@@ -2,14 +2,22 @@ name: CLIPGEN AI — proses antrean klip
 
 on:
   schedule:
-    # Tiap 10 menit (UTC). Jadwal GitHub bisa terlambat beberapa menit
-    # saat beban tinggi — itu normal untuk tier gratis.
+    # Tiap 5 menit (UTC) sebagai pengaman antrean. Jadwal GitHub bisa
+    # terlambat beberapa menit saat beban tinggi — normal tier gratis.
     - cron: "*/5 * * * *"
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "Job spesifik dari pemicu instan (kosong = kuras antrean)"
+        required: false
+        type: string
 
-# Satu run pada satu waktu: antrean diproses berurutan, tidak tabrakan.
+# PARALEL: tiap job punya grup concurrency sendiri, jadi banyak
+# pengunjung diproses bersamaan di runner terpisah. Run cron/manual
+# tanpa job_id memakai run_id unik. Klaim atomik di worker.py tetap
+# mencegah job yang sama diproses dua kali.
 concurrency:
-  group: clipgen-worker
+  group: clipgen-${{ inputs.job_id || github.run_id }}
   cancel-in-progress: false
 
 permissions:
@@ -96,11 +104,13 @@ jobs:
             echo "secret YT_COOKIES kosong/belum ada, jalan tanpa cookies"
           fi
 
-      - name: Proses satu job antrean
+      - name: Proses job (target pemicu instan / kuras antrean)
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
           YT_COOKIES_FILE: ${{ runner.temp }}/yt-cookies.txt
+          TARGET_JOB_ID: ${{ inputs.job_id }}
+          MAX_JOBS_PER_RUN: "5"
         run: python worker.py
 
       - name: Hapus file cookies
