@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """CLIPGEN AI — worker pemrosesan klip (GitHub Actions, gratis).
 
-Satu run = paling banyak SATU job:
-  ambil job 'queued'/'failed' tertua dari Supabase (failed = retry) →
+Paralel: tiap pemicu instan membawa TARGET_JOB_ID job-nya sendiri dan
+  berjalan di runner GitHub terpisah, jadi banyak pengunjung diproses
+  bersamaan tanpa menunggu antrean. Run cron/manual tanpa target
+  menguras sampai MAX_JOBS_PER_RUN job berurutan sebagai pengaman.
+  ambil job 'queued'/'failed' (failed = retry), klaim atomik →
   tandai 'processing' →
   unduh video sumber (yt-dlp) → transkrip (subtitle otomatis bila ada,
   fallback faster-whisper small CPU int8) → analisis momen →
@@ -17,6 +20,8 @@ Env wajib (GitHub Secrets, JANGAN hardcode):
 Env opsional:
   DRY_RUN=1             cetak rencana saja, tanpa jaringan/tulisan
   WHISPER_MODEL=small   nama model faster-whisper
+  TARGET_JOB_ID=uuid    hanya proses job ini (pemicu instan per job)
+  MAX_JOBS_PER_RUN=5    batas job per run cron/manual tanpa target
   YT_COOKIES_FILE=path  file cookies YouTube (Netscape format) dari
                         GitHub Secret YT_COOKIES; dipakai yt-dlp
                         --cookies bila file ada dan tidak kosong
@@ -36,6 +41,11 @@ DRY_RUN = os.environ.get("DRY_RUN") == "1"
 SUPABASE_URL = os.environ.get("SUPABASE_URL", "").rstrip("/")
 SERVICE_KEY = os.environ.get("SUPABASE_SERVICE_KEY", "")
 WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "small")
+TARGET_JOB_ID = os.environ.get("TARGET_JOB_ID", "").strip()
+try:
+    MAX_JOBS_PER_RUN = max(1, int(os.environ.get("MAX_JOBS_PER_RUN", "5")))
+except ValueError:
+    MAX_JOBS_PER_RUN = 5
 
 
 def log(*args):
@@ -103,30 +113,58 @@ class Supabase:
         return dest
 
 
-def claim_next_job(sb):
-    """Ambil job queued/failed tertua dan klaim atomik.
-
-    Job 'failed' ikut diambil agar kegagalan sementara (mis. blokir bot
-    YouTube) ter-retry otomatis di run berikutnya. Klaim tetap kondisional
-    pada status yang terbaca, jadi dua run bersamaan tidak bisa mengklaim
-    job yang sama.
-    """
-    rows = sb.get("/jobs?status=in.(queued,failed)"
-                  "&order=created_at.asc&limit=1"
-                  "&select=id,project_id,user_id,created_at,status")
-    if not rows:
-        return None
-    job = rows[0]
-    if job["status"] == "failed":
-        log("retry job failed", job["id"])
+def _try_claim(sb, job):
+    """Klaim atomik satu job; None bila sudah diklaim run paralel lain."""
     claimed = sb.patch(
         f"/jobs?id=eq.{job['id']}&status=eq.{job['status']}",
         {"status": "processing", "tahap": "menyiapkan sumber video",
          "mulai_pada": now_iso(), "error": None})
-    if not claimed:  # sudah diklaim run lain
+    if not claimed:
         log("job", job["id"], "sudah diklaim worker lain, lewati")
         return None
+    if job["status"] == "failed":
+        log("retry job failed", job["id"])
     return job
+
+
+def claim_job(sb, job_id):
+    """Klaim job spesifik milik pemicu instan ini.
+
+    Bila job sudah processing/done (mis. cron keburu mengambilnya),
+    keluar tenang — job tetap diproses run yang mengklaimnya.
+    """
+    rows = sb.get(f"/jobs?id=eq.{job_id}"
+                  "&select=id,project_id,user_id,created_at,status")
+    if not rows:
+        log("job target", job_id, "tidak ditemukan, selesai")
+        return None
+    job = rows[0]
+    if job["status"] not in ("queued", "failed"):
+        log("job target", job_id, "status", job["status"],
+            "— sudah ditangani run lain, selesai")
+        return None
+    return _try_claim(sb, job)
+
+
+def claim_next_job(sb, exclude_ids=()):
+    """Ambil job queued/failed tertua dan klaim atomik.
+
+    Job 'failed' ikut diambil agar kegagalan sementara ter-retry.
+    Kandidat dibaca beberapa sekaligus: bila yang tertua sudah
+    diklaim run paralel lain, lanjut ke kandidat berikutnya, bukan
+    berhenti. exclude_ids = job yang sudah dicoba run ini, agar job
+    gagal permanen tidak memblokir antrean di belakangnya.
+    """
+    rows = sb.get("/jobs?status=in.(queued,failed)"
+                  "&order=created_at.asc&limit=20"
+                  "&select=id,project_id,user_id,created_at,status")
+    for job in rows:
+        if job["id"] in exclude_ids:
+            continue
+        claimed = _try_claim(sb, job)
+        if claimed:
+            return claimed
+    return None
 
 
 def set_stage(sb, job, tahap):
@@ -1201,7 +1239,7 @@ def process(sb, job):
 def main():
     if DRY_RUN:
         log("DRY_RUN: rencana run worker CLIPGEN AI")
-        log("1. GET jobs status queued/failed tertua, limit 1 (service key)")
+        log("1. klaim TARGET_JOB_ID saja (paralel) atau kuras antrean maks MAX_JOBS_PER_RUN")
         log("2. Klaim atomik PATCH status=processing "
             "(kondisional status terbaca; failed = retry)")
         log("3. Baca projects.sumber_url/storage_path + pengaturan "
@@ -1228,26 +1266,42 @@ def main():
             "(GitHub Secrets).")
         return 2
     sb = Supabase()
-    job = claim_next_job(sb)
-    if not job:
-        log("tidak ada job queued/failed, selesai")
-        return 0
-    log("memproses job", job["id"], "project", job["project_id"])
-    try:
-        process(sb, job)
-    except Exception as exc:  # error jujur ke database, bukan pura-pura
-        msg = str(exc)[:1000]
-        log("GAGAL:", msg)
+    attempted = set()
+    processed = 0
+    failures = 0
+    limit = 1 if TARGET_JOB_ID else MAX_JOBS_PER_RUN
+    while processed < limit:
+        if TARGET_JOB_ID:
+            job = claim_job(sb, TARGET_JOB_ID)
+        else:
+            job = claim_next_job(sb, exclude_ids=attempted)
+        if not job:
+            break
+        attempted.add(job["id"])
+        processed += 1
+        log("memproses job", job["id"], "project", job["project_id"],
+            f"({processed}/{limit} run ini)")
         try:
-            sb.patch(f"/jobs?id=eq.{job['id']}",
-                     {"status": "failed", "tahap": "gagal", "error": msg,
-                      "selesai_pada": now_iso()})
-            sb.patch(f"/projects?id=eq.{job['project_id']}",
-                     {"status": "failed", "updated_at": now_iso()})
-        except Exception as patch_exc:
-            log("gagal menulis status failed:", patch_exc)
-        return 1
-    return 0
+            process(sb, job)
+        except Exception as exc:  # error jujur ke database
+            failures += 1
+            msg = str(exc)[:1000]
+            log("GAGAL:", msg)
+            try:
+                sb.patch(f"/jobs?id=eq.{job['id']}",
+                         {"status": "failed", "tahap": "gagal",
+                          "error": msg, "selesai_pada": now_iso()})
+                sb.patch(f"/projects?id=eq.{job['project_id']}",
+                         {"status": "failed", "updated_at": now_iso()})
+            except Exception as patch_exc:
+                log("gagal menulis status failed:", patch_exc)
+            # lanjut ke job berikutnya: satu kegagalan tidak
+            # memblokir pengunjung lain di antrean
+    if processed == 0:
+        log("tidak ada job untuk diproses, selesai")
+        return 0
+    log(f"run selesai: {processed} job dicoba, {failures} gagal")
+    return 1 if failures == processed else 0
 
 
 if __name__ == "__main__":

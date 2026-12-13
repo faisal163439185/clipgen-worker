@@ -5,7 +5,7 @@
 // payment_requests -> approved. Idempotent (cek status approved + provider_ref).
 // Pemicu instan robot: POST /jobs/trigger (JWT Supabase) -> verifikasi
 // job queued milik user -> workflow_dispatch GitHub Actions. Tanpa secret
-// GITHUB_TOKEN endpoint menjawab not_configured dan cron 10 menit di
+// GITHUB_TOKEN endpoint menjawab not_configured dan cron 5 menit di
 // workflow tetap menjadi pengaman (tidak ada yang rusak).
 // Secrets (wrangler secret put, JANGAN tulis nilai di kode):
 //   PAYPAL_CLIENT_ID, PAYPAL_SECRET, PAYPAL_WEBHOOK_ID, PAYPAL_ENV (sandbox|live)
@@ -60,7 +60,7 @@ export function rateLimitAllow(key, limit, windowMs, now = Date.now()) {
   hits.push(now); triggerHits.set(key, hits);
   return true;
 }
-export function githubDispatch(env) {
+export function githubDispatch(env, jobId) {
   const repo = env.GITHUB_REPO || 'faisal163439185/clipgen-worker';
   const workflow = env.GITHUB_WORKFLOW || 'process-clips.yml';
   return {
@@ -74,7 +74,8 @@ export function githubDispatch(env) {
         'Content-Type': 'application/json',
         'User-Agent': 'CLIPGEN-AI-Worker',
       },
-      body: JSON.stringify({ ref: env.GITHUB_REF || 'main' }),
+      body: JSON.stringify({ ref: env.GITHUB_REF || 'main',
+        inputs: jobId ? { job_id: jobId } : {} }),
     },
   };
 }
@@ -346,22 +347,22 @@ export default {
           return json(env, { triggered: false, reason: 'no_queued_job' }, 409);
         }
         if (!env.GITHUB_TOKEN) {
-          // Belum dipasang pemilik: bukan error, cron 10 menit tetap jalan.
+          // Belum dipasang pemilik: bukan error, cron 5 menit tetap jalan.
           return json(env, { triggered: false, reason: 'not_configured',
-                             fallback: 'cron_10m' }, 202);
+                             fallback: 'cron_5m' }, 202);
         }
         if (!rateLimitAllow(`user:${user.id}`, 12, 60 * 60 * 1000) ||
             !rateLimitAllow(`project:${project_id}`, 1, 5 * 60 * 1000) ||
             !rateLimitAllow('global', 60, 60 * 60 * 1000)) {
           return json(env, { triggered: false, reason: 'rate_limited',
-                             fallback: 'cron_10m' }, 429);
+                             fallback: 'cron_5m' }, 429);
         }
-        const { url: ghUrl, init } = githubDispatch(env);
+        const { url: ghUrl, init } = githubDispatch(env, queued[0].id);
         const r = await fetch(ghUrl, init);
         if (r.status === 204) return json(env, { triggered: true }, 202);
         // Jangan bocorkan detail/token; cron tetap pengaman.
         return json(env, { triggered: false, reason: 'github_' + r.status,
-                           fallback: 'cron_10m' }, 502);
+                           fallback: 'cron_5m' }, 502);
       }
 
       return json(env, { error: 'not_found' }, 404);
