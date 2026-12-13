@@ -3,11 +3,18 @@
 // Midtrans QRIS (Core API charge) + notifikasi webhook (verifikasi SHA512)
 // Aktivasi: update profiles.plan+credits via Supabase service key,
 // payment_requests -> approved. Idempotent (cek status approved + provider_ref).
+// Pemicu instan robot: POST /jobs/trigger (JWT Supabase) -> verifikasi
+// job queued milik user -> workflow_dispatch GitHub Actions. Tanpa secret
+// GITHUB_TOKEN endpoint menjawab not_configured dan cron 10 menit di
+// workflow tetap menjadi pengaman (tidak ada yang rusak).
 // Secrets (wrangler secret put, JANGAN tulis nilai di kode):
 //   PAYPAL_CLIENT_ID, PAYPAL_SECRET, PAYPAL_WEBHOOK_ID, PAYPAL_ENV (sandbox|live)
 //   MIDTRANS_SERVER_KEY, MIDTRANS_ENV (sandbox|production)
 //   SUPABASE_URL, SUPABASE_SERVICE_KEY
-// Vars: IDR_RATE (default 16000), ALLOWED_ORIGIN (https://clipgen-ai.fun)
+//   GITHUB_TOKEN (fine-grained PAT, repo clipgen-worker saja,
+//     permission Actions: Read and write)
+// Vars: IDR_RATE (default 16000), ALLOWED_ORIGIN (https://clipgen-ai.fun),
+//   GITHUB_REPO, GITHUB_WORKFLOW, GITHUB_REF (ada default di kode)
 
 export const PLANS = {
   standard: { usd: 10, credits: 3500, label: 'STANDARD' },
@@ -36,6 +43,40 @@ export async function midtransSignatureValid(n, serverKey) {
 export function midtransPaid(n) {
   return (n.transaction_status === 'settlement') ||
     (n.transaction_status === 'capture' && n.fraud_status === 'accept');
+}
+
+// --- Pemicu instan robot (workflow_dispatch) ---
+export function isUuid(s) {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+    .test(String(s || ''));
+}
+// Rate-limit in-memory per isolate Worker (lapisan tambahan; gerbang
+// utamanya adalah job harus benar-benar queued milik user terautentikasi,
+// yang hanya lahir dari RPC kredit/retry server-side).
+const triggerHits = new Map(); // key -> [timestamp ms]
+export function rateLimitAllow(key, limit, windowMs, now = Date.now()) {
+  const hits = (triggerHits.get(key) || []).filter(t => now - t < windowMs);
+  if (hits.length >= limit) { triggerHits.set(key, hits); return false; }
+  hits.push(now); triggerHits.set(key, hits);
+  return true;
+}
+export function githubDispatch(env) {
+  const repo = env.GITHUB_REPO || 'faisal163439185/clipgen-worker';
+  const workflow = env.GITHUB_WORKFLOW || 'process-clips.yml';
+  return {
+    url: `https://api.github.com/repos/${repo}/actions/workflows/${workflow}/dispatches`,
+    init: {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${env.GITHUB_TOKEN}`,
+        Accept: 'application/vnd.github+json',
+        'X-GitHub-Api-Version': '2022-11-28',
+        'Content-Type': 'application/json',
+        'User-Agent': 'CLIPGEN-AI-Worker',
+      },
+      body: JSON.stringify({ ref: env.GITHUB_REF || 'main' }),
+    },
+  };
 }
 
 function cors(env) {
@@ -288,6 +329,39 @@ export default {
           }
         }
         return new Response('ok');
+      }
+
+      // Pemicu instan: job baru di dashboard -> robot GitHub langsung jalan.
+      // Syarat: JWT Supabase valid + ada job queued milik user untuk
+      // project itu. Token GitHub hanya secret Worker ini.
+      if (url.pathname === '/jobs/trigger' && req.method === 'POST') {
+        const user = await authUser(env, req);
+        if (!user) return json(env, { error: 'not_authenticated' }, 401);
+        const { project_id } = await req.json().catch(() => ({}));
+        if (!isUuid(project_id)) return json(env, { error: 'invalid_project' }, 400);
+        const queued = await sb(env,
+          `/jobs?project_id=eq.${project_id}&user_id=eq.${user.id}` +
+          `&status=eq.queued&select=id&limit=1`);
+        if (!queued.length) {
+          return json(env, { triggered: false, reason: 'no_queued_job' }, 409);
+        }
+        if (!env.GITHUB_TOKEN) {
+          // Belum dipasang pemilik: bukan error, cron 10 menit tetap jalan.
+          return json(env, { triggered: false, reason: 'not_configured',
+                             fallback: 'cron_10m' }, 202);
+        }
+        if (!rateLimitAllow(`user:${user.id}`, 12, 60 * 60 * 1000) ||
+            !rateLimitAllow(`project:${project_id}`, 1, 5 * 60 * 1000) ||
+            !rateLimitAllow('global', 60, 60 * 60 * 1000)) {
+          return json(env, { triggered: false, reason: 'rate_limited',
+                             fallback: 'cron_10m' }, 429);
+        }
+        const { url: ghUrl, init } = githubDispatch(env);
+        const r = await fetch(ghUrl, init);
+        if (r.status === 204) return json(env, { triggered: true }, 202);
+        // Jangan bocorkan detail/token; cron tetap pengaman.
+        return json(env, { triggered: false, reason: 'github_' + r.status,
+                           fallback: 'cron_10m' }, 502);
       }
 
       return json(env, { error: 'not_found' }, 404);
