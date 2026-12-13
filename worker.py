@@ -444,9 +444,9 @@ YT_FORMAT = ("bv*[height<=720][vcodec^=avc1]+ba[ext=m4a]/"
 # Sumber lebih dari 2 jam tidak diunduh utuh: analisis dari VTT,
 # lalu hanya potongan tiap momen yang diunduh (--download-sections).
 LONG_SOURCE_SECONDS = 2 * 60 * 60
-# Mode download: video utuh maks sesuai pilihan (144-1080p); tolak jujur di atas 500 MB
-# (batas storage/bandwidth) dengan pesan jelas, bukan gagal diam-diam.
-MAX_DOWNLOAD_BYTES = 500 * 1024 * 1024
+# Mode download: bucket Supabase free menolak file >50 MB (EntityTooLarge),
+# jadi batas aman 45 MB; tolak SEBELUM unduh penuh bila estimasi melebihi.
+MAX_DOWNLOAD_BYTES = 45 * 1024 * 1024
 
 
 # SUPPORT ALL URL: semua situs yang didukung yt-dlp (1.000+ extractor):
@@ -615,13 +615,33 @@ def yt_format(max_height):
             f"bv*[height<={h}]+ba/b[height<={h}]/b")
 
 
+def probe_download_size(url, max_height):
+    """Estimasi ukuran format terpilih tanpa mengunduh; None bila tak diketahui."""
+    cmd = ytdlp_cmd(url) + ["-f", yt_format(max_height), "--skip-download",
+           "--print", "%(filesize,filesize_approx)s", url]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        for line in reversed(r.stdout.strip().splitlines()):
+            if line.strip().isdigit():
+                return int(line.strip())
+    except Exception:
+        pass
+    return None
+
+
 def download_full(url, work, max_height=720):
     """Unduh video UTUH maks max_height (mode download). Return path MP4.
 
     --max-filesize menghentikan unduhan yang ukurannya diketahui
-    melebihi 500 MB; ukuran akhir tetap dicek manual karena estimasi
+    melebihi batas; ukuran akhir tetap dicek manual karena estimasi
     yt-dlp tidak selalu tersedia (format gabungan video+audio).
     """
+    est = probe_download_size(url, max_height)
+    if est and est > MAX_DOWNLOAD_BYTES:
+        raise RuntimeError(
+            f"Full video at {max_height}p is about {est/(1024*1024):.0f} MB, "
+            f"over the {MAX_DOWNLOAD_BYTES//(1024*1024)} MB storage limit. "
+            "Pick a lower resolution (360p/480p) or use AI Auto / Manual Cut.")
     cmd = ytdlp_cmd(url) + [
            "-f", yt_format(max_height),
            "--merge-output-format", "mp4",
@@ -642,7 +662,7 @@ def download_full(url, work, max_height=720):
         raise RuntimeError(
             f"Full video is {size / (1024 * 1024):.0f} MB, over the "
             f"{MAX_DOWNLOAD_BYTES // (1024 * 1024)} MB download limit. "
-            "Try a shorter video or use AI Auto / Manual Cut instead.")
+            "Pick a lower resolution or use AI Auto / Manual Cut instead.")
     return video
 
 
