@@ -19,7 +19,7 @@
 // unduhan browser (Content-Disposition), TANPA Video Library/storage.
 // Platform yang tidak bisa di-resolve dari Worker (mis. YouTube memblokir IP
 // datacenter / hanya DASH terpisah) menjawab 422; dashboard jatuh ke antrean
-// robot lama (Video Library, 45 MB) tanpa potong dobel.
+// berhenti jujur tanpa simpan ke Video Library, tanpa potong kredit.
 // Vars: IDR_RATE (default 16000), ALLOWED_ORIGIN (https://clipgen-ai.fun),
 //   GITHUB_REPO, GITHUB_WORKFLOW, GITHUB_REF (ada default di kode)
 
@@ -564,15 +564,14 @@ export default {
         const media = await resolveDirectMedia(sourceUrl, maxHeight);
         if (!media) {
           // Jujur: platform ini tidak bisa streaming langsung dari Worker.
-          // Dashboard jatuh ke antrean robot (Video Library); belum ada
-          // kredit terpotong di jalur ini.
+          // Tidak disimpan ke Video Library; belum ada kredit terpotong.
           return json(env, { error: 'direct_unsupported',
-            fallback: 'queue' }, 422);
+            fallback: 'none' }, 422);
         }
         const cap = Number(env.DIRECT_DOWNLOAD_MAX_BYTES) ||
           DIRECT_DOWNLOAD_MAX_BYTES;
         if (media.size && media.size > cap) {
-          return json(env, { error: 'direct_too_large', fallback: 'queue',
+          return json(env, { error: 'direct_too_large', fallback: 'none',
             max_bytes: cap }, 413);
         }
         // Potong kredit atomik via RPC (SQL direct-download.sql).
@@ -587,9 +586,9 @@ export default {
           if (/insufficient_credits/.test(e.message)) {
             return json(env, { error: 'insufficient_credits' }, 402);
           }
-          // RPC belum dipasang: jangan potong apa pun, dashboard antre biasa.
+          // RPC belum dipasang: jangan potong apa pun, dashboard berhenti jujur.
           return json(env, { error: 'direct_not_configured',
-            fallback: 'queue' }, 501);
+            fallback: 'none' }, 501);
         }
         const ext = /\.webm(\?|#|$)/i.test(media.url) ? 'webm' : 'mp4';
         const filename = safeFilename(media.title, ext);

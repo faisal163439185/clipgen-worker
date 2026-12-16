@@ -705,41 +705,18 @@ def download_full(url, work, max_height=720):
 
 
 def process_download(sb, job, project):
-    """Mode download: unduh utuh -> bucket clips -> 1 baris clips."""
-    url = project.get("sumber_url")
-    if not url:
-        raise RuntimeError("Full-video download needs a video URL.")
-    with tempfile.TemporaryDirectory(prefix="clipgen-") as tmp:
-        work = Path(tmp)
-        cfg = project.get("pengaturan") or {}
-        max_height = cfg.get("max_height") or 720
-        set_stage(sb, job, f"mengunduh video utuh (maks {max_height}p)")
-        video = download_full(url, work, max_height)
-        duration = media_duration(video)
-        title = str(project.get("judul") or "Full video").strip()[:120]
-        slug = re.sub(r"[^A-Za-z0-9]+", "-", title).strip("-")[:40] \
-            or "full-video"
-        base = f"{job['user_id']}/{project['id']}/00_{slug}-FULL"
-        set_stage(sb, job, "mengunggah video utuh ke Library")
-        mp4_path = sb.upload("clips", f"{base}.mp4", video, "video/mp4")
-        sb.insert("clips", {
-            "project_id": project["id"], "user_id": job["user_id"],
-            "judul": title, "hook": "FULL VIDEO",
-            "mulai_detik": 0, "selesai_detik": duration,
-            "durasi_detik": duration, "viral_score": None,
-            "kategori": "Download",
-            "alasan": f"Full video download (max {max_height}p)",
-            "storage_path": mp4_path, "srt_path": None})
-        log(f"download utuh selesai: {mp4_path} "
-            f"({video.stat().st_size / (1024 * 1024):.1f} MB, "
-            f"durasi {duration})")
-    sb.patch(f"/projects?id=eq.{project['id']}",
-             {"status": "done", "updated_at": now_iso()})
-    sb.patch(f"/jobs?id=eq.{job['id']}",
-             {"status": "done", "tahap": "selesai",
-              "selesai_pada": now_iso(), "error": None})
-    log(f"job {job['id']} done: download utuh")
+    """Mode download lama dinonaktifkan (perintah pemilik 16 Des 2026).
 
+    Download video utuh hanya streaming langsung ke perangkat pengunjung
+    lewat Worker /download/direct/*; tidak pernah disimpan ke Video
+    Library (khusus hasil clipping). Job mode download lama yang masih
+    antre gagal jujur di sini, bukan diam-diam masuk library.
+    """
+    raise RuntimeError(
+        "Full-video downloads now go straight to your device and are "
+        "never saved to the Video Library. Please start the download "
+        "again from Create New Clip; if the platform blocks direct "
+        "download, no credits are used.")
 
 def download_section(url, start, end, dest):
     """Unduh hanya potongan start-end detik (video panjang)."""
